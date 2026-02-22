@@ -1,143 +1,291 @@
-import { useEffect, useRef, useState } from 'react';
-import Ably from 'ably';
+import React, { useEffect, useRef, useState } from "react";
+import * as Ably from "ably";
 
-const ABLY_KEY = 'YwsqLA.4od-dw:-h2pqc1TD_dMHjdyWJgq81LfPw94Papmq9qQtexgQ6k'; // get free key from ably.com
+const ably = new Ably.Realtime({
+  key: "YwsqLA.4od-dw:-h2pqc1TD_dMHjdyWJgq81LfPw94Papmq9qQtexgQ6k", 
+});
 
-const words = [
-  'apple',
-  'dragon',
-  'car',
-  'pizza',
-  'mountain',
-  'camera',
-  'robot',
-  'football',
+const channel = ably.channels.get("pictionary-global");
+
+const WORDS = [
+  "Apple",
+  "Car",
+  "Guitar",
+  "Mountain",
+  "Laptop",
+  "Pizza",
+  "Tiger",
+  "Rocket",
+  "Castle",
+  "Football",
 ];
 
+const TOTAL_ROUNDS = 5;
+const CANVAS_SIZE = 500;
+
+type Player = {
+  id: string;
+  name: string;
+  score: number;
+};
+
+type Stroke = {
+  x: number;
+  y: number;
+  dragging: boolean;
+};
+
 export default function App() {
-  const [name, setName] = useState('');
-  const [joined, setJoined] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [me, setMe] = useState<Player | null>(null);
+  const [players, setPlayers] = useState<Player[]>([]);
+  const [round, setRound] = useState(1);
+  const [drawerId, setDrawerId] = useState<string | null>(null);
+  const [wordOptions, setWordOptions] = useState<string[]>([]);
+  const [word, setWord] = useState<string | null>(null);
+  const [guess, setGuess] = useState("");
+  const [gameOver, setGameOver] = useState(false);
+  const [isDrawing, setIsDrawing] = useState(false);
 
-  const [players, setPlayers] = useState([]);
-  const [messages, setMessages] = useState([]);
-  const [drawEvents, setDrawEvents] = useState([]);
+  /* ------------------- JOIN ------------------- */
+  const joinGame = (name: string) => {
+    const player: Player = {
+      id: crypto.randomUUID(),
+      name,
+      score: 0,
+    };
+    setMe(player);
+    channel.publish("join", player);
+  };
 
-  const canvasRef = useRef(null);
-  const drawing = useRef(false);
-
-  const clientRef = useRef(null);
-  const channelRef = useRef(null);
-
-  const [word] = useState(words[Math.floor(Math.random() * words.length)]);
-
+  /* ------------------- ABLY ------------------- */
   useEffect(() => {
-    if (!joined) return;
+    channel.subscribe((msg) => {
+      const data = msg.data;
 
-    const client = new Ably.Realtime({ key: ABLY_KEY });
-    const channel = client.channels.get('pictionary-room');
+      if (msg.name === "join") {
+        setPlayers((p) =>
+          p.find((x) => x.id === data.id) ? p : [...p, data]
+        );
+      }
 
-    clientRef.current = client;
-    channelRef.current = channel;
+      if (msg.name === "state") {
+        setPlayers(data.players);
+        setRound(data.round);
+        setDrawerId(data.drawerId);
+        setWord(data.word);
+        setGameOver(data.gameOver);
+      }
 
-    channel.subscribe('join', (msg) => {
-      setPlayers((p) => [...p, msg.data]);
+      if (msg.name === "draw") {
+        drawRemote(data);
+      }
+
+      if (msg.name === "clear") {
+        clearCanvas();
+      }
     });
 
-    channel.subscribe('chat', (msg) => {
-      setMessages((m) => [...m, msg.data]);
+    return () => channel.unsubscribe();
+  }, []);
+
+  /* ------------------- GAME LOGIC ------------------- */
+  useEffect(() => {
+    if (players.length > 1 && !drawerId && me?.id === players[0].id) {
+      startRound(1);
+    }
+  }, [players]);
+
+  const startRound = (r: number) => {
+    const drawer = players[(r - 1) % players.length];
+    const options = shuffle([...WORDS]).slice(0, 5);
+
+    channel.publish("state", {
+      players,
+      round: r,
+      drawerId: drawer.id,
+      word: null,
+      gameOver: false,
     });
 
-    channel.subscribe('draw', (msg) => {
-      const ctx = canvasRef.current.getContext('2d');
-      ctx.lineTo(msg.data.x, msg.data.y);
-      ctx.stroke();
+    if (drawer.id === me?.id) {
+      setWordOptions(options);
+    }
+
+    clearCanvas();
+    channel.publish("clear", {});
+  };
+
+  const selectWord = (w: string) => {
+    setWord(w);
+    channel.publish("state", {
+      players,
+      round,
+      drawerId,
+      word: w,
+      gameOver: false,
     });
-
-    channel.publish('join', { name });
-
-    return () => client.close();
-  }, [joined]);
-
-  const sendChat = (text) => {
-    channelRef.current.publish('chat', { player: name, text });
+    setWordOptions([]);
   };
 
-  const sendDraw = (x, y) => {
-    channelRef.current.publish('draw', { x, y });
+  const submitGuess = () => {
+    if (!word || !me) return;
+
+    if (guess.toLowerCase() === word.toLowerCase()) {
+      const updated = players.map((p) =>
+        p.id === me.id ? { ...p, score: p.score + 10 } : p
+      );
+
+      if (round === TOTAL_ROUNDS) {
+        channel.publish("state", {
+          players: updated,
+          round,
+          drawerId,
+          word,
+          gameOver: true,
+        });
+      } else {
+        channel.publish("state", {
+          players: updated,
+          round: round + 1,
+          drawerId: null,
+          word: null,
+          gameOver: false,
+        });
+      }
+    }
+
+    setGuess("");
   };
 
-  const start = () => (drawing.current = true);
-  const end = () => (drawing.current = false);
-
-  const move = (e) => {
-    if (!drawing.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    sendDraw(e.clientX - rect.left, e.clientY - rect.top);
+  /* ------------------- DRAWING ------------------- */
+  const startDraw = (e: React.MouseEvent) => {
+    if (me?.id !== drawerId || !word) return;
+    setIsDrawing(true);
+    draw(e, false);
   };
 
-  if (!joined) {
+  const endDraw = () => setIsDrawing(false);
+
+  const draw = (e: React.MouseEvent, dragging: boolean) => {
+    if (!isDrawing && dragging) return;
+    const rect = canvasRef.current!.getBoundingClientRect();
+    const stroke = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      dragging,
+    };
+    drawRemote(stroke);
+    channel.publish("draw", stroke);
+  };
+
+  const drawRemote = (s: Stroke) => {
+    const ctx = canvasRef.current!.getContext("2d")!;
+    ctx.strokeStyle = "#333";
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    if (!s.dragging) ctx.moveTo(s.x - 1, s.y);
+    else ctx.lineTo(s.x, s.y);
+    ctx.stroke();
+  };
+
+  const clearCanvas = () => {
+    const ctx = canvasRef.current!.getContext("2d")!;
+    ctx.clearRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+  };
+
+  /* ------------------- UI ------------------- */
+  if (!me) {
     return (
-      <div style={{ textAlign: 'center', marginTop: 100 }}>
-        <h1>Pictionary</h1>
+      <div className="center">
+        <h1>🎨 Scribble Party</h1>
         <input
-          placeholder="Enter name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
+          placeholder="Your name"
+          onKeyDown={(e) =>
+            e.key === "Enter" && joinGame(e.currentTarget.value)
+          }
         />
-        <br />
-        <button onClick={() => setJoined(true)}>Join</button>
+      </div>
+    );
+  }
+
+  if (gameOver) {
+    const sorted = [...players].sort((a, b) => b.score - a.score);
+    return (
+      <div className="center">
+        <h1>🏆 Winner Table</h1>
+        {sorted.map((p, i) => (
+          <div key={p.id}>
+            {i + 1}. {p.name} — {p.score}
+          </div>
+        ))}
+        <button onClick={() => startRound(1)}>🔁 Replay</button>
       </div>
     );
   }
 
   return (
-    <div style={{ padding: 20 }}>
-      <h2>Draw & Guess</h2>
-      <div>Players: {players.map((p) => p.name).join(', ')}</div>
+    <div className="app">
+      <h2>Round {round} / {TOTAL_ROUNDS}</h2>
+      <h3>
+        Drawer: {players.find((p) => p.id === drawerId)?.name}
+      </h3>
+
+      {me.id === drawerId && !word && (
+        <div className="words">
+          {wordOptions.map((w) => (
+            <button key={w} onClick={() => selectWord(w)}>
+              {w}
+            </button>
+          ))}
+        </div>
+      )}
 
       <canvas
         ref={canvasRef}
-        width={700}
-        height={400}
-        onMouseDown={start}
-        onMouseUp={end}
-        onMouseMove={move}
-        style={{ border: '2px solid black', background: 'white' }}
+        width={CANVAS_SIZE}
+        height={CANVAS_SIZE}
+        onMouseDown={startDraw}
+        onMouseMove={(e) => draw(e, true)}
+        onMouseUp={endDraw}
+        onMouseLeave={endDraw}
       />
 
-      <h3>Chat</h3>
-      <Chat messages={messages} sendChat={sendChat} />
+      {me.id !== drawerId && word && (
+        <div className="guess">
+          <input
+            value={guess}
+            onChange={(e) => setGuess(e.target.value)}
+            placeholder="Your guess..."
+          />
+          <button onClick={submitGuess}>Guess</button>
+        </div>
+      )}
 
-      <h3>Word: {word}</h3>
-    </div>
-  );
-}
-
-function Chat({ messages, sendChat }) {
-  const [text, setText] = useState('');
-
-  const send = () => {
-    if (!text) return;
-    sendChat(text);
-    setText('');
-  };
-
-  return (
-    <div>
-      <div style={{ height: 150, overflow: 'auto', border: '1px solid #ccc' }}>
-        {messages.map((m, i) => (
-          <div key={i}>
-            <b>{m.player}</b>: {m.text}
+      <div className="scores">
+        {players.map((p) => (
+          <div key={p.id}>
+            {p.name}: {p.score}
           </div>
         ))}
       </div>
 
-      <input
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder="Guess..."
-      />
-      <button onClick={send}>Send</button>
+      <style>{`
+        body { margin: 0; font-family: Inter, sans-serif; background: linear-gradient(135deg,#667eea,#764ba2); color: white; }
+        .center { display:flex; flex-direction:column; align-items:center; justify-content:center; height:100vh; gap:12px; }
+        .app { padding:20px; text-align:center; }
+        canvas { background:#fff; border-radius:12px; margin:16px auto; display:block; }
+        input { padding:10px; border-radius:8px; border:none; }
+        button { padding:10px 14px; border:none; border-radius:8px; background:#ffdd57; cursor:pointer; font-weight:600; }
+        .words { display:flex; gap:8px; justify-content:center; flex-wrap:wrap; }
+        .scores { margin-top:12px; }
+      `}</style>
     </div>
   );
+}
+
+/* ------------------- UTIL ------------------- */
+function shuffle<T>(arr: T[]) {
+  return arr.sort(() => Math.random() - 0.5);
 }
